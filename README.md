@@ -1,115 +1,61 @@
-# simple_photogrammetry_gui
+# Photogrammetry Studio
 
-## Usage:
+一个桌面端的多视图三维重建工具：选一个图片文件夹，出**彩色点云 / 贴图网格 / 3DGS 场景**。
+Flutter 写界面，底层串 COLMAP + OpenMVS + MVS-Texturing + graphdeco 3DGS 的命令行。
 
-Windows Users: You will be prompted to download missing dependencies, click **Install (Cuda)** if you have an Nvidia GPU, and if not, click **Install (No Cuda)**.
+> 上游是 [edin45/simple_photogrammetry_gui](https://github.com/edin45/simple_photogrammetry_gui)（MIT）。
+> 本仓库在它的基础上做了两件事：**Gaussian Splatting 从 brush 换成官方 CUDA 3DGS**，
+> 并把重建链路参数化，方便无 GUI 的服务器批跑。
 
-Linux Users: All dependencies are packaged in the .AppImage - so this step does not apply
+## 两条路线
 
-Then click "Select Image Folder" to select the folder containing the images.
+| 路线 | 产物 | 用到的工具 |
+| --- | --- | --- |
+| 网格（Photogrammetry） | `textured.obj` + 贴图、稠密彩色点云 `model_dense.ply` | COLMAP（SfM）→ OpenMVS DensifyPointCloud（MVS）→ PoissonRecon + SurfaceTrimmer（网格）→ texrecon（贴图）→ decimateMesh（抽稀） |
+| 3DGS（Gaussian Splatting） | `splat.ply`（高斯）、`splat_cloud.ply`（点云） | COLMAP（SfM）→ image_undistorter → 官方 3DGS `train.py` |
 
-Aftewards click **Select Output Folder** to select the folder where the result should be stored (There should be plenty of disk space in the location of the output folder).
+两条路线共用前半段 SfM。3DGS 只接受去畸变的 PINHOLE 数据集，所以比原来多一步 undistort；
+相机模型规约、显存自动定档、OOM 降档都在 `3dgs/spg_train.py` 里。
 
-![alt text](https://raw.githubusercontent.com/edin45/simple_photogrammetry_gui/master/readme_imgs/scanning_screen_v1.1.2.png)
+## 和上游的差别（`3dgs` 分支）
 
-Lastly, click start. The finished result will be in the output folder with the name: **textured.obj**
+1. **Gaussian Splatting 不再用 brush**。`scanningScreenModel.dart` 里 brush 的调用、下载、依赖检查
+   全部换成官方 3DGS：`global_mapper → image_undistorter → spg_train.py → splat_to_cloud.py`。
+   GNU/Linux 上 brush 依赖 Vulkan，纯 CUDA 服务器跑不动；官方实现和 COLMAP 共用同一套 CUDA 环境。
+2. **自动化优先级**：上游 `runCommand` 忽略退出码（任一步失败也继续往下跑，最后拿到一堆垃圾）；
+   这里保留 GUI 行为但每一步都写日志，批跑脚本见下。
+3. 参数化输出目录，便于批量处理多组数据。
 
-## Building:
+## 构建
 
-### Windows:
-    ```
-    git clone https://github.com/edin45/simple_photogrammetry_gui.git
-    cd simple_photogrammetry_gui
-    flutter clean
-    flutter pub get
-    flutter build windows --release
-    ```
+Windows / Linux 都用 Flutter 编译（Flutter ≥ 3.12）：
 
-   then alongside the simple_photogrammetry_gui.exe (in the build/windows/runner/Release folder) put your desired (compiled!) version of openmvs as a zip file called openmvs.zip (zip the contents of the folder not the folder itself, or it will not work).
-   
-   Along with zip files of:
-  
-   - decimateMesh.exe (compiled from python/decimateMesh.py using command: pyinstaller --onefile decimateMesh.py --collect-all pymeshlab)
-   - resizeImages.exe (compiled from python/resizeImages.py using command: pyinstaller --onefile resizeImages.py)
-   - texrecon.exe (is in the folder mvs-texturing)
-
-### Linux (Ubuntu 22.04 Docker):
-
-This is experimental - so it could have issues,
-but if it works it should compile all dependencies, collect them and set them up, and finally package everything into a nice .AppImage
-this should work on pretty much all Linux distros as we create an Ubuntu 22.04 docker & compile in there.
-    
-    ```
-    git clone https://github.com/edin45/simple_photogrammetry_gui.git
-    cd simple_photogrammetry_gui/linux_compilation_scripts_wip
-    docker build -t simple_photogrammetry_gui_box .
-    docker run -it -v $(pwd)/..:/workspace/simple_photogrammetry_gui simple_photogrammetry_gui_box /bin/bash
-    cd /workspace
-    cp simple_photogrammetry_gui/linux_compilation_scripts_wip/compile_dependecies.sh .
-    cp simple_photogrammetry_gui/linux_compilation_scripts_wip/build_appimage.sh .
-    ./compile_dependecies.sh
-    ./build_appimage.sh
-    cp *.AppImage simple_photogrammetry_gui/
-    ```
-
-### Nix
-
-The Nix build supports x86-64 Linux and provides two variants. Both include the
-command-line programs used by the reconstruction pipeline.
-
-| Variant | Run in one command | Native dependencies | Host requirement |
-| --- | --- | --- | --- |
-| CUDA | `nix run .#cuda` | CUDA-enabled COLMAP and OpenMVS | An NVIDIA driver compatible with CUDA 12.9 |
-| CPU | `nix run .#cpu` | CPU-only COLMAP and OpenMVS | No NVIDIA driver |
-
-Install a current version of [Nix](https://nixos.org/download/), then run the
-variant that matches the computer. The CPU choice concerns the photogrammetry
-pipeline. Gaussian splatting uses Brush and has its own graphics hardware
-requirements.
-
-To keep a `result` link instead of launching immediately, build a variant and
-run its launcher:
-
-```sh
-nix build .#cuda
-./result/bin/simple_photogrammetry_gui
+```bash
+flutter pub get
+flutter build windows --release   # 或 flutter build linux --release
 ```
 
-Replace `cuda` with `cpu` for the CPU package. The unqualified `nix run` and
-`nix build` commands currently select CUDA by default.
+> 路径里**不要有中文**：MSBuild 会把中文目录读成乱码，报 `Unable to read file: ...app.dill`。
 
-To work on the Flutter source, enter a temporary shell containing Flutter and
-the CUDA build libraries. Set the same application mode used by the CUDA
-package when launching the unwrapped application:
+首次启动时如果缺依赖，程序会提示下载 COLMAP/OpenMVS/texrecon 等工具包；
+3DGS 的 Python 环境需要手工准备（见 [3dgs/README.md](3dgs/README.md)）。
 
-```sh
-nix develop
-SIMPLE_PHOTOGRAMMETRY_GPU_TYPE=cuda flutter run -d linux
+## 服务器批跑（无 GUI）
+
+服务器上不需要 Flutter：解包 AppImage 后用 `squashfs-root/usr/bin` 里的二进制直接串流程。
+再用 `spg_headless.sh`（网格）/ `spg_train.py`（3DGS）按样本目录批量跑
+按样本目录批量跑两条路线，输出规范化为：
+
+```
+<OUT>/<sample>/{cloud,mesh,splat,logs}/  +  <OUT>/summary.tsv
 ```
 
-To load the development shell automatically, install
-[direnv](https://direnv.net/docs/installation.html), add its hook to your shell,
-review `.envrc`, and approve it once:
+## 许可
 
-```sh
-direnv allow
-```
+- 本项目代码：MIT（沿用上游）。
+- 上游 3DGS（graphdeco-inria/gaussian-splatting）：INRIA/MPII 自定义许可，**仅限非商业研究用途**。
+- brush（已不再使用）：Apache-2.0。
 
-`.envrc` contains only `use flake`, so it loads the same pinned tools as
-`nix develop`. Direnv requires approval because `.envrc` is shell code from the
-checkout.
+## 致谢
 
-For an explanation of the Nix files, dependency pinning, CI checks, and local
-validation, see [Maintaining the Nix build](docs/nix.md).
- 
-## Based on:
-
- OpenMVS: https://github.com/cdcseacave/openMVS
- 
- Colmap: https://colmap.github.io/
- 
- mvs-texturing: https://github.com/nmoehrle/mvs-texturing
-
- PoissonRecon: https://github.com/mkazhdan/PoissonRecon
- 
- Brush: https://github.com/ArthurBrussee/brush
+edin45/simple_photogrammetry_gui、COLMAP、OpenMVS、MVS-Texturing、graphdeco-inria/gaussian-splatting。

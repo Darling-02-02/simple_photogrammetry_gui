@@ -92,9 +92,19 @@ class ScanningScreenModel {
           ? path.join(directory, "colmap", "bin", "colmap.exe")
           : path.join(appDir, "colmap");
 
-      String brushPath = Platform.isWindows
-          ? path.join(directory, "brush", "brush_app.exe")
-          : path.join(appDir, "brush", "brush_app");
+      // Gaussian Splatting 改成官方 graphdeco 3DGS（CUDA）：需要一个装了 torch 的 python + 仓库里的 3dgs/ 脚本
+      String gsRepoPath = Platform.environment["SPG_3DGS"] ??
+          (Platform.isWindows ? path.join(directory, "3dgs") : path.join(appDir, "3dgs"));
+
+      String gsPython = Platform.environment["SPG_PYTHON"] ?? "";
+      if (gsPython.isEmpty) {
+        final bundledPython = Platform.isWindows
+            ? path.join(directory, "python", "python.exe")
+            : path.join(appDir, "python3");
+        gsPython = (await File(bundledPython).exists())
+            ? bundledPython
+            : (Platform.isWindows ? "python" : "python3");
+      }
 
       String openMvsPath = Platform.isWindows
           ? path.join(directory, 'openMVS')
@@ -126,7 +136,7 @@ class ScanningScreenModel {
       int totalStepNumber = 10;
 
       if (photogrammetry_or_splat) {
-        totalStepNumber = 4;
+        totalStepNumber = 5;
       }
 
       await _prepFolders(outputPath);
@@ -229,6 +239,12 @@ class ScanningScreenModel {
       }
 
       if (photogrammetry_or_splat) {
+        final splatSparsePath = path.join(outputPath, "temp", "sparse_splat");
+        final splatDensePath = path.join(outputPath, "temp", "dense_splat");
+        final splatOutPath = path.join(outputPath, "splat");
+
+        await Directory(splatSparsePath).create(recursive: true);
+
         await runCommand(colmapPath, [
           "global_mapper",
           "--database_path",
@@ -236,19 +252,46 @@ class ScanningScreenModel {
           "--image_path",
           imagesPath,
           "--output_path",
-          imagesPath,
+          splatSparsePath,
         ]);
 
-        view.status = "4/$totalStepNumber Training Splat";
+        // 原版 3DGS 只接受去畸变的 PINHOLE 数据集，必须先 undistort 再训练
+        view.status = "4/$totalStepNumber Undistorting Images";
         view.setState(() {});
 
-        await runCommand(brushPath, [
+        await runCommand(colmapPath, [
+          "image_undistorter",
+          "--image_path",
           imagesPath,
-          "--export-path",
-          outputPath,
-          "--total-steps",
+          "--input_path",
+          path.join(splatSparsePath, "0"),
+          "--output_path",
+          splatDensePath,
+          "--output_type",
+          "COLMAP",
+        ]);
+
+        view.status = "5/$totalStepNumber Training Gaussian Splatting";
+        view.setState(() {});
+
+        await runCommand(gsPython, [
+          path.join(gsRepoPath, "spg_train.py"),
+          "--from-dense",
+          splatDensePath,
+          "-o",
+          splatOutPath,
+          "--steps",
           splat_training_steps,
-        ], workingFolder: outputPath);
+          "--colmap",
+          colmapPath,
+        ], workingFolder: gsRepoPath);
+
+        // splat.ply 是高斯属性表，顺手转一份普通彩色点云
+        await runCommand(gsPython, [
+          path.join(gsRepoPath, "splat_to_cloud.py"),
+          path.join(splatOutPath, "splat.ply"),
+          path.join(splatOutPath, "splat_cloud.ply"),
+        ], workingFolder: gsRepoPath);
 
         view.status = "Done";
         view.setState(() {});
@@ -617,6 +660,9 @@ class ScanningScreenModel {
 
     print("Directory: $directory");
 
+    final gsRepo = Platform.environment["SPG_3DGS"] ??
+        path.join(directory, "3dgs");
+
     bool hasAllDependencies = false;
     if (Platform.isWindows) {
       bool hasColmap = await Directory(path.join(directory, "colmap")).exists();
@@ -630,7 +676,7 @@ class ScanningScreenModel {
       bool fastDownscaler = await File(
         path.join(directory, "fast_downscaler", "fast_downscaler.exe"),
       ).exists();
-      bool hasBrush = await File(path.join(directory, "brush", "brush_app.exe")).exists();
+      bool has3dgs = await File(path.join(gsRepo, "spg_train.py")).exists();
 
       hasAllDependencies =
           hasColmap &&
@@ -641,13 +687,14 @@ class ScanningScreenModel {
           hasTextureMesh &&
           hasPoissonRecon &&
           hasSurfaceTrimmer &&
-          hasBrush &&
+          has3dgs &&
           fastDownscaler;
     } else if (Platform.isLinux) {
       hasAllDependencies = true;
     }
 
-    if ((await SharedPreferences.getInstance()).getString("did_download") == "V1") {
+    if ((await SharedPreferences.getInstance()).getString("did_download") == "V1" &&
+        await File(path.join(gsRepo, "spg_train.py")).exists()) {
       hasAllDependencies = true;
     }
 
@@ -692,14 +739,11 @@ class ScanningScreenModel {
         );
       }
 
-      await downloadResource(
-        "https://github.com/ArthurBrussee/brush/releases/download/v0.3.0/brush-app-x86_64-pc-windows-msvc.zip",
-        "brush.zip",
-        (line) {
-            view.logs = "Brush $line\n${view.logs}";
-            view.setState(() {});
-        }
-      );
+      // Gaussian Splatting 改走官方 3DGS（CUDA），不再下载 brush；
+      // 3DGS 需要 python + torch + CUDA 扩展，安装见 3dgs/README.md
+      view.logs =
+          "Gaussian Splatting 需要 python/torch，见 3dgs/README.md\n${view.logs}";
+      view.setState(() {});
 
       view.logs = "Extracting...\n${view.logs}";
       view.setState(() {});
@@ -709,8 +753,6 @@ class ScanningScreenModel {
       } else {
         await extractZip("colmap_amd.zip", path.join(directory, "colmap"));
       }
-
-      await extractZip("brush.zip", path.join(directory, "brush"));
 
       await extractZip("decimateMesh.zip", directory);
 

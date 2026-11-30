@@ -14,7 +14,7 @@ class TitleBar extends StatelessWidget {
               child: Container(
                 padding: EdgeInsets.only(left: 10),
                 alignment: Alignment.centerLeft,
-                child: Text("Simple Photogrammetry Gui", style: TextStyle(color: Colors.white)),
+                child: Text("Photogrammetry Studio", style: TextStyle(color: Colors.white)),
               ),
             ),
           ),
